@@ -1,0 +1,34 @@
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# App build & packaging outputs
+build/
+*.app/
+*.iconset/
+*.dmg
+*.zip
+*.dSYM/
+
+# Xcode & IDE
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.xcuserstate
+.vscode/
+.idea/
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*~
