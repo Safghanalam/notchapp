@@ -40,11 +40,12 @@ chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS/Info.plist"
 
 if [[ -f "$ROOT_DIR/scripts/make-icon.swift" ]]; then
-    ICON_FLAGS=()
     if [[ -n "${SWIFT_MODULE_CACHE_PATH:-}" ]]; then
-        ICON_FLAGS+=(-module-cache-path "$SWIFT_MODULE_CACHE_PATH")
+        ICON_CMD=(swift -module-cache-path "$SWIFT_MODULE_CACHE_PATH" "$ROOT_DIR/scripts/make-icon.swift" "$RESOURCES_DIR/AppIcon.icns")
+    else
+        ICON_CMD=(swift "$ROOT_DIR/scripts/make-icon.swift" "$RESOURCES_DIR/AppIcon.icns")
     fi
-    if swift "${ICON_FLAGS[@]}" "$ROOT_DIR/scripts/make-icon.swift" "$RESOURCES_DIR/AppIcon.icns" >/dev/null 2>&1; then
+    if "${ICON_CMD[@]}" >/dev/null 2>&1; then
         echo "Generated AppIcon.icns"
     fi
 fi
