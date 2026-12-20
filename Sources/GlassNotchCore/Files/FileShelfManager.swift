@@ -86,6 +86,22 @@ public final class FileShelfManager {
         save()
     }
 
+    @discardableResult
+    public func pruneMissing() -> Int {
+        let missingIDs = Set(items.filter { !$0.isAvailable }.map(\.id))
+        guard !missingIDs.isEmpty else { return 0 }
+        items.removeAll { missingIDs.contains($0.id) }
+        selectedIDs.subtract(missingIDs)
+        for id in missingIDs {
+            thumbnails.removeValue(forKey: id)
+        }
+        if let hovered = hoveredItemID, missingIDs.contains(hovered) {
+            hoveredItemID = nil
+        }
+        save()
+        return missingIDs.count
+    }
+
     public func loadThumbnailIfNeeded(for item: ShelfItem) async {
         guard thumbnails[item.id] == nil, let url = item.resolveURL() else { return }
         let image = await ShelfThumbnailLoader.shared.loadThumbnail(for: url)

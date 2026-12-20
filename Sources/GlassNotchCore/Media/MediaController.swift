@@ -8,16 +8,27 @@ public final class MediaController {
     public private(set) var currentItem: MediaItem?
     public private(set) var artworkImage: NSImage?
     public private(set) var permissionWarnings: [MediaSource: String] = [:]
+    public private(set) var jsDisabledSources: Set<MediaSource> = []
+    public var isNotchExpanded: Bool = false
     public var isScrubbing: Bool = false
     public var scrubValue: Double = 0
+
+    private struct CachedBrowserTab: Sendable {
+        let windowIndex: Int
+        let tabIndex: Int
+    }
 
     private let settings: AppSettings
     private let scriptRunner = AppleScriptRunner()
     private let artworkCache = NSCache<NSString, NSImage>()
     private var lastArtworkKey: String?
+    private var lastBrowserTabCache: [MediaSource: CachedBrowserTab] = [:]
     private var pollTimer: Timer?
+    private var currentPollInterval: TimeInterval = 3.0
     private var elapsedTickTimer: Timer?
     private var notificationObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var isScreenAsleep = false
     private var isRefreshing = false
 
     private static let fieldSeparator = "|||GLASSNOTCH|||"
@@ -28,7 +39,7 @@ public final class MediaController {
     }
 
     public func start() {
-        guard notificationObservers.isEmpty else { return }
+        guard notificationObservers.isEmpty && workspaceObservers.isEmpty else { return }
 
         let dnc = DistributedNotificationCenter.default()
         let names: [Notification.Name] = [
@@ -45,18 +56,21 @@ public final class MediaController {
             notificationObservers.append(observer)
         }
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        let wnc = NSWorkspace.shared.notificationCenter
+        let sleepObserver = wnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                await self?.refresh()
+                self?.handleScreensDidSleep()
             }
         }
+        let wakeObserver = wnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleScreensDidWake()
+            }
+        }
+        workspaceObservers.append(contentsOf: [sleepObserver, wakeObserver])
 
-        // Smooth local progress advancement between polls while playing.
-        elapsedTickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.advanceElapsedLocally()
-            }
-        }
+        isScreenAsleep = false
+        startTimers()
 
         Task { @MainActor in
             await refresh()
@@ -69,14 +83,71 @@ public final class MediaController {
             dnc.removeObserver(observer)
         }
         notificationObservers.removeAll()
+
+        let wnc = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wnc.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+
+        pollTimer?.invalidate()
+        pollTimer = nil
+        elapsedTickTimer?.invalidate()
+        elapsedTickTimer = nil
+        isScreenAsleep = false
+    }
+
+    private func handleScreensDidSleep() {
+        isScreenAsleep = true
         pollTimer?.invalidate()
         pollTimer = nil
         elapsedTickTimer?.invalidate()
         elapsedTickTimer = nil
     }
 
+    private func handleScreensDidWake() {
+        isScreenAsleep = false
+        startTimers()
+        Task { @MainActor in
+            await refresh()
+        }
+    }
+
+    private func startTimers() {
+        guard !isScreenAsleep, !notificationObservers.isEmpty else { return }
+        schedulePollTimer(interval: desiredPollInterval())
+
+        if elapsedTickTimer == nil {
+            // Smooth local progress advancement between polls while playing.
+            elapsedTickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.advanceElapsedLocally()
+                }
+            }
+        }
+    }
+
+    private func desiredPollInterval() -> TimeInterval {
+        if currentItem?.isPlaying == true {
+            return 2.0
+        }
+        return 3.0
+    }
+
+    private func schedulePollTimer(interval: TimeInterval) {
+        guard !isScreenAsleep, !notificationObservers.isEmpty else { return }
+        if pollTimer != nil && currentPollInterval == interval { return }
+        pollTimer?.invalidate()
+        currentPollInterval = interval
+        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                await self?.refresh()
+            }
+        }
+    }
+
     public func refresh() async {
-        guard !isRefreshing else { return }
+        guard !isRefreshing, !isScreenAsleep else { return }
         isRefreshing = true
         defer { isRefreshing = false }
 
@@ -120,8 +191,14 @@ public final class MediaController {
             chosen = candidates.first
         }
 
-        currentItem = chosen
-        await updateArtwork(for: chosen)
+        if isScrubbing {
+            await updateArtwork(for: currentItem)
+        } else {
+            currentItem = chosen
+            await updateArtwork(for: chosen)
+        }
+
+        schedulePollTimer(interval: desiredPollInterval())
     }
 
     public func togglePlayPause() {
@@ -378,6 +455,74 @@ public final class MediaController {
         }
 
         let sep = Self.fieldSeparator
+        var cachedProbeItem: MediaItem?
+        var cachedProbePlayback: (windowIndex: Int, tabIndex: Int, info: BrowserPlaybackInfo)?
+
+        // Fast path: probe the last active YouTube tab directly before scanning all windows/tabs.
+        if let cached = lastBrowserTabCache[source] {
+            let titleProp = source == .safari ? "name" : "title"
+            let activeTabExpr = source == .safari ? "index of current tab of w" : "active tab index of w"
+            let probeScript = """
+            tell application "\(appName)"
+                if (count of windows) < \(cached.windowIndex) then return ""
+                try
+                    set w to window \(cached.windowIndex)
+                    if (count of tabs of w) < \(cached.tabIndex) then return ""
+                    set t to tab \(cached.tabIndex) of w
+                    set u to URL of t
+                    if u contains "youtube.com/watch" or u contains "youtube.com/shorts" or u contains "music.youtube.com" or u contains "youtu.be/" then
+                        set ttl to ""
+                        try
+                            set ttl to \(titleProp) of t
+                        end try
+                        set isCur to "0"
+                        if \(cached.tabIndex) is (\(activeTabExpr)) and \(cached.windowIndex) is 1 then set isCur to "1"
+                        return u & "\(sep)" & ttl & "\(sep)" & "\(cached.windowIndex)" & "\(sep)" & "\(cached.tabIndex)" & "\(sep)" & isCur
+                    end if
+                end try
+                return ""
+            end tell
+            """
+
+            let probeResult = await scriptRunner.run(probeScript)
+            recordPermissionState(probeResult, for: source)
+            if probeResult.isPermissionDenied {
+                lastBrowserTabCache.removeValue(forKey: source)
+                return nil
+            }
+
+            if let raw = probeResult.stringValue, !raw.isEmpty {
+                let parts = raw.components(separatedBy: sep)
+                if parts.count >= 5 {
+                    let urlString = parts[0]
+                    let cleanTitle = YouTubeParser.cleanTabTitle(parts[1])
+                    if !cleanTitle.isEmpty, cleanTitle.lowercased() != "youtube" {
+                        let wIdx = Int(parts[2]) ?? cached.windowIndex
+                        let tIdx = Int(parts[3]) ?? cached.tabIndex
+                        let isCur = parts[4] == "1"
+                        let playback = await queryBrowserPlaybackInfo(source: source, windowIndex: wIdx, tabIndex: tIdx)
+                        cachedProbePlayback = (wIdx, tIdx, playback)
+                        let item = makeBrowserMediaItem(
+                            source: source,
+                            urlString: urlString,
+                            cleanTitle: cleanTitle,
+                            windowIndex: wIdx,
+                            tabIndex: tIdx,
+                            isCurrentTab: isCur,
+                            playback: playback
+                        )
+                        if playback.isPlaying == true || isCur {
+                            lastBrowserTabCache[source] = CachedBrowserTab(windowIndex: wIdx, tabIndex: tIdx)
+                            return item
+                        }
+                        cachedProbeItem = item
+                    }
+                }
+            } else {
+                lastBrowserTabCache.removeValue(forKey: source)
+            }
+        }
+
         let script: String
         if source == .safari {
             script = """
@@ -446,23 +591,60 @@ public final class MediaController {
 
         let result = await scriptRunner.run(script)
         recordPermissionState(result, for: source)
-        guard let raw = result.stringValue, !raw.isEmpty else { return nil }
+        guard let raw = result.stringValue, !raw.isEmpty else {
+            if cachedProbeItem == nil {
+                lastBrowserTabCache.removeValue(forKey: source)
+            }
+            return cachedProbeItem
+        }
 
         let parts = raw.components(separatedBy: sep)
-        guard parts.count >= 5 else { return nil }
+        guard parts.count >= 5 else { return cachedProbeItem }
 
         let urlString = parts[0]
         let cleanTitle = YouTubeParser.cleanTabTitle(parts[1])
-        guard !cleanTitle.isEmpty, cleanTitle.lowercased() != "youtube" else { return nil }
+        guard !cleanTitle.isEmpty, cleanTitle.lowercased() != "youtube" else {
+            if cachedProbeItem == nil {
+                lastBrowserTabCache.removeValue(forKey: source)
+            }
+            return cachedProbeItem
+        }
 
-        let videoID = YouTubeParser.extractVideoID(from: urlString)
-        let thumbnailURL = videoID.flatMap(YouTubeParser.thumbnailURL(forVideoID:))
-        let wIdx = Int(parts[2])
-        let tIdx = Int(parts[3])
+        let wIdx = Int(parts[2]) ?? 1
+        let tIdx = Int(parts[3]) ?? 1
+        lastBrowserTabCache[source] = CachedBrowserTab(windowIndex: wIdx, tabIndex: tIdx)
 
         // Probe live playback state, currentTime, and duration via JS when browser JS Apple Events are enabled.
-        let playback = await queryBrowserPlaybackInfo(source: source, windowIndex: wIdx ?? 1, tabIndex: tIdx ?? 1)
-        let isPlaying = playback.isPlaying ?? (parts[4] == "1")
+        let playback: BrowserPlaybackInfo
+        if let probed = cachedProbePlayback, probed.windowIndex == wIdx, probed.tabIndex == tIdx {
+            playback = probed.info
+        } else {
+            playback = await queryBrowserPlaybackInfo(source: source, windowIndex: wIdx, tabIndex: tIdx)
+        }
+
+        return makeBrowserMediaItem(
+            source: source,
+            urlString: urlString,
+            cleanTitle: cleanTitle,
+            windowIndex: wIdx,
+            tabIndex: tIdx,
+            isCurrentTab: parts[4] == "1",
+            playback: playback
+        )
+    }
+
+    private func makeBrowserMediaItem(
+        source: MediaSource,
+        urlString: String,
+        cleanTitle: String,
+        windowIndex: Int,
+        tabIndex: Int,
+        isCurrentTab: Bool,
+        playback: BrowserPlaybackInfo
+    ) -> MediaItem {
+        let videoID = YouTubeParser.extractVideoID(from: urlString)
+        let thumbnailURL = videoID.flatMap(YouTubeParser.thumbnailURL(forVideoID:))
+        let isPlaying = playback.isPlaying ?? isCurrentTab
         let duration = playback.duration
         let elapsed = playback.elapsed
 
@@ -476,8 +658,8 @@ public final class MediaController {
             artworkURL: thumbnailURL,
             sourceURL: URL(string: urlString),
             canSeek: duration > 0,
-            tabWindowIndex: wIdx,
-            tabIndex: tIdx
+            tabWindowIndex: windowIndex,
+            tabIndex: tabIndex
         )
     }
 
@@ -539,7 +721,37 @@ public final class MediaController {
         }
 
         let result = await scriptRunner.run(script)
+        if isJavaScriptDisabledError(result) {
+            jsDisabledSources.insert(source)
+            return nil
+        }
+        if result.errorCode == nil, result.errorMessage == nil, let value = result.stringValue {
+            jsDisabledSources.remove(source)
+            return value
+        }
         return result.stringValue
+    }
+
+    private func isJavaScriptDisabledError(_ result: AppleScriptResult) -> Bool {
+        if result.errorCode == -1743 {
+            return true
+        }
+        guard let message = result.errorMessage?.lowercased() else { return false }
+        if message.contains("allow javascript from apple events")
+            || message.contains("javascript from apple events")
+            || message.contains("executing javascript through applescript is turned off")
+            || message.contains("javascript through applescript") {
+            return true
+        }
+        if message.contains("javascript") && (
+            message.contains("turned off")
+                || message.contains("disabled")
+                || message.contains("not enabled")
+                || message.contains("develop menu")
+        ) {
+            return true
+        }
+        return false
     }
 
     private func focusBrowserTab(source: MediaSource, windowIndex: Int, tabIndex: Int) async {
@@ -637,13 +849,21 @@ public final class MediaController {
     }
 
     private func fetchAppleMusicArtwork() async -> NSImage? {
-        let tempPath = NSTemporaryDirectory() + "glassnotch_music_art.jpg"
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassnotch_music_art_\(UUID().uuidString).jpg")
+        let tempPath = tempURL.path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        defer {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
         let script = """
         tell application "Music"
             if (count of artworks of current track) is 0 then return ""
             set artData to raw data of artwork 1 of current track
         end tell
         set fPath to POSIX file "\(tempPath)"
+        set fRef to missing value
         try
             set fRef to open for access fPath with write permission
             set eof fRef to 0
@@ -651,14 +871,19 @@ public final class MediaController {
             close access fRef
             return "\(tempPath)"
         on error
-            try
-                close access fPath
-            end try
+            if fRef is not missing value then
+                try
+                    close access fRef
+                end try
+            end if
             return ""
         end try
         """
         let result = await scriptRunner.run(script)
-        guard let path = result.stringValue, !path.isEmpty else { return nil }
-        return NSImage(contentsOfFile: path)
+        guard let path = result.stringValue, !path.isEmpty,
+              let data = try? Data(contentsOf: tempURL) else {
+            return nil
+        }
+        return NSImage(data: data)
     }
 }

@@ -138,14 +138,33 @@ public final class CalendarManager {
     }
 
     public func openInCalendarApp(event: CalendarEventItem) {
-        let seconds = event.startDate.timeIntervalSinceReferenceDate
-        if let url = URL(string: "ical://ekevent/\(event.id)") {
+        let encodedID = event.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? event.id
+        if let url = URL(string: "ical://ekevent/\(encodedID)") {
             if NSWorkspace.shared.open(url) { return }
         }
+        let components = Foundation.Calendar.current.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: event.startDate
+        )
+        guard let year = components.year,
+              let month = components.month,
+              let day = components.day,
+              let hour = components.hour,
+              let minute = components.minute,
+              let second = components.second else {
+            return
+        }
+        let timeOfDay = (hour * 3600) + (minute * 60) + second
         let script = """
+        set targetDate to current date
+        set day of targetDate to 1
+        set year of targetDate to \(year)
+        set month of targetDate to \(month)
+        set day of targetDate to \(day)
+        set time of targetDate to \(timeOfDay)
         tell application "Calendar"
             activate
-            view calendar at (current date) + (\(Int(seconds - Date().timeIntervalSinceReferenceDate)))
+            view calendar at targetDate
         end tell
         """
         Task {

@@ -13,6 +13,7 @@ public final class NotchWindowController: NSObject {
     private var localMouseMonitor: Any?
     private var fullscreenTimer: Timer?
     private var isPanelExpandedSize = false
+    private var didClickInsideWhileExpanded = false
 
     public init(viewModel: NotchViewModel) {
         self.viewModel = viewModel
@@ -61,6 +62,10 @@ public final class NotchWindowController: NSObject {
     }
 
     public func setPanelSize(expanded: Bool) {
+        if !expanded {
+            didClickInsideWhileExpanded = false
+            releaseKeyFocus()
+        }
         guard isPanelExpandedSize != expanded else { return }
         isPanelExpandedSize = expanded
         let targetFrame = expanded ? viewModel.geometry.expandedPanelFrame : viewModel.geometry.closedPanelFrame
@@ -84,7 +89,22 @@ public final class NotchWindowController: NSObject {
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+        updateFullscreenTimer()
         updateFullscreenVisibility()
+    }
+
+    public func updateFullscreenTimer() {
+        if viewModel.settings.hideInFullscreen {
+            guard fullscreenTimer == nil else { return }
+            fullscreenTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.updateFullscreenVisibility()
+                }
+            }
+        } else {
+            fullscreenTimer?.invalidate()
+            fullscreenTimer = nil
+        }
     }
 
     public func revealPanel() {
@@ -135,23 +155,37 @@ public final class NotchWindowController: NSObject {
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            if event.keyCode == 49, self.viewModel.isExpanded, self.viewModel.selectedTab == .files {
+            guard event.window === self.panel, self.viewModel.isExpanded else { return event }
+            if event.keyCode == 49, self.viewModel.selectedTab == .files {
                 if self.viewModel.fileShelf.previewSelectedOrFirst() {
                     return nil
                 }
             }
-            if event.keyCode == 53, self.viewModel.isExpanded {
+            if event.keyCode == 53 {
+                self.didClickInsideWhileExpanded = false
+                self.releaseKeyFocus()
                 self.viewModel.collapseImmediately()
                 return nil
             }
             return event
         }
+    }
 
-        fullscreenTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.updateFullscreenVisibility()
-            }
+    private func acquireKeyFocusIfAppropriate() {
+        guard viewModel.isExpanded else { return }
+        if !panel.allowKeyFocus {
+            panel.allowKeyFocus = true
         }
+        if !panel.isKeyWindow {
+            panel.makeKey()
+        }
+    }
+
+    private func releaseKeyFocus() {
+        if panel.isKeyWindow {
+            panel.resignKey()
+        }
+        panel.allowKeyFocus = false
     }
 
     private func handlePointerEvent(type: NSEvent.EventType, screenPoint: NSPoint) {
@@ -165,9 +199,26 @@ public final class NotchWindowController: NSObject {
         switch type {
         case .mouseMoved:
             viewModel.setHovering(isInside)
+            if !viewModel.isExpanded {
+                if panel.allowKeyFocus || panel.isKeyWindow {
+                    didClickInsideWhileExpanded = false
+                    releaseKeyFocus()
+                }
+            } else if isInside && viewModel.selectedTab == .files {
+                acquireKeyFocusIfAppropriate()
+            } else if !isInside && !didClickInsideWhileExpanded && (panel.allowKeyFocus || panel.isKeyWindow) {
+                releaseKeyFocus()
+            }
         case .leftMouseDown, .rightMouseDown:
-            if !isInside && viewModel.isExpanded && !viewModel.isPinned {
-                viewModel.collapseImmediately()
+            if isInside && viewModel.isExpanded {
+                didClickInsideWhileExpanded = true
+                acquireKeyFocusIfAppropriate()
+            } else if !isInside && viewModel.isExpanded {
+                didClickInsideWhileExpanded = false
+                releaseKeyFocus()
+                if !viewModel.isPinned {
+                    viewModel.collapseImmediately()
+                }
             }
         default:
             break
@@ -270,20 +321,32 @@ final class NotchHostingView: NSView {
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if sender.draggingSource is ShelfDragSourceView {
+            return []
+        }
         viewModel.handleDragEntered()
         return .copy
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if sender.draggingSource is ShelfDragSourceView {
+            return []
+        }
         viewModel.handleDragEntered()
         return .copy
     }
 
     override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        if sender?.draggingSource is ShelfDragSourceView {
+            return
+        }
         viewModel.handleDragExited()
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if sender.draggingSource is ShelfDragSourceView {
+            return false
+        }
         let pasteboard = sender.draggingPasteboard
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL], !urls.isEmpty else {

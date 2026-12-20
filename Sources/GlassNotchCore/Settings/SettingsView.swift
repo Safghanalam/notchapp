@@ -42,6 +42,22 @@ public struct SettingsView: View {
                         in: 0.05...0.60,
                         step: 0.05
                     )
+
+                    HStack {
+                        Text("Hover close delay")
+                        Spacer()
+                        Text(String(format: "%.2fs", viewModel.settings.hoverCloseDelay))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { viewModel.settings.hoverCloseDelay },
+                            set: { viewModel.settings.hoverCloseDelay = $0 }
+                        ),
+                        in: 0.10...0.80,
+                        step: 0.05
+                    )
                 }
 
                 Toggle("Show pill on external / non-notch displays", isOn: Binding(

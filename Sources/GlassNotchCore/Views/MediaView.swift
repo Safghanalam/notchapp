@@ -85,9 +85,12 @@ public struct MediaView: View {
                 .notchReveal(isRevealed, delay: 0.08, offsetY: -3, scale: 0.95)
             }
 
-            // Middle row: Full-width iPhone-style timeline scrubber
+            // Middle row: Full-width iPhone-style timeline scrubber (or JS-disabled tip pill for browsers)
             if item.duration > 0 {
                 iPhoneTimelineBar(item: item, media: media)
+                    .notchReveal(isRevealed, delay: 0.10, offsetY: -2, scale: 0.97)
+            } else if item.source.isBrowser && media.jsDisabledSources.contains(item.source) {
+                jsDisabledTipPill(for: item.source)
                     .notchReveal(isRevealed, delay: 0.10, offsetY: -2, scale: 0.97)
             }
 
@@ -119,6 +122,27 @@ public struct MediaView: View {
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.spring(response: 0.34, dampingFraction: 0.82), value: item.title)
+    }
+
+    private func jsDisabledTipPill(for source: MediaSource) -> some View {
+        let menuPath = source == .safari
+            ? "Develop → Allow JavaScript from Apple Events"
+            : "View → Developer → Allow JavaScript from Apple Events"
+        return HStack(spacing: 5) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.62))
+            Text("\(source.shortName): \(menuPath)")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.68))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
+        .background(Capsule(style: .continuous).fill(.white.opacity(0.08)))
+        .overlay(Capsule(style: .continuous).strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+        .help("Enable \(menuPath) in \(source.shortName) for live playback state, scrubbing, and controls.")
     }
 
     @ViewBuilder

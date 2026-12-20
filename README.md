@@ -15,10 +15,10 @@ A minimal, clean, native macOS **Liquid Glass** notch utility built with **Swift
   - One-click **Join** buttons automatically detected for **Zoom**, **Google Meet**, **Microsoft Teams**, and **Webex** links.
 - **File Box (Drop Shelf)**
   - Drag any file or folder onto the **closed** notch to open straight into the File Box.
-  - Stores lightweight file bookmarks (no duplication), persists across restarts, and supports **AirDrop**, **Copy**, **Quick Look** (`Space`), **multi-select**, and **drag-out** to Finder or any app.
+  - Stores lightweight file bookmarks (no duplication), persists across restarts, and supports **AirDrop**, **Copy**, **Quick Look** (`Space`), **multi-select**, **multi-file drag-out** to Finder or any app, and **Prune** (removes missing file references when any item becomes unavailable).
 - **Native macOS Polish**
   - Seamless obsidian closed notch with live indicators (artwork badge + equalizer, upcoming event dot, or file count badge).
-  - Smooth spring bounce animation when opening and closing out of the hardware notch.
+  - Smooth spring bounce animation when opening and closing out of the hardware notch, with configurable **hover open and close delays** in **Settings** (when expand-on-hover is enabled).
   - Dynamic panel resizing — when closed, the window shrinks strictly to the notch strip so **zero area below the menu bar is blocked**.
   - Automatic floating pill fallback on external or non-notch displays.
   - Optional **Launch at Login** (`SMAppService`) and minimal menu bar icon for **Settings...**, **Pin Notch Open**, and **Quit**.
@@ -143,3 +143,9 @@ Unit tests cover `NotchGeometry`, `YouTubeParser`, `MeetingLinkParser`, and `Fil
 ## Contributing
 
 Issues and pull requests are welcome! Before opening a PR, please run `swift test` and `./scripts/build-app.sh`.
+
+---
+
+## License
+
+GlassNotch is released under the [MIT License](LICENSE).

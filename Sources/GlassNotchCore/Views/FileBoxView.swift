@@ -76,6 +76,12 @@ public struct FileBoxView: View {
             .font(.system(size: 10.5, weight: .medium))
             .foregroundStyle(.white.opacity(0.6))
 
+            if fileShelf.items.contains(where: { !$0.isAvailable }) {
+                actionPill(title: "Prune", symbol: "sparkles", tint: .orange.opacity(0.32)) {
+                    fileShelf.pruneMissing()
+                }
+            }
+
             Spacer()
 
             actionPill(title: "AirDrop", symbol: "paperplane.fill", tint: .blue.opacity(0.45)) {
@@ -122,8 +128,8 @@ private struct ShelfTileView: View {
     private var isAvailable: Bool { item.isAvailable }
 
     var body: some View {
-        VStack(spacing: 5) {
-            ZStack(alignment: .topTrailing) {
+        ZStack(alignment: .topTrailing) {
+            VStack(spacing: 5) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 13, style: .continuous)
                         .fill(.white.opacity(0.08))
@@ -143,25 +149,51 @@ private struct ShelfTileView: View {
                 .frame(width: 74, height: 66)
                 .opacity(isAvailable ? 1.0 : 0.4)
 
-                if isHovering {
-                    HStack(spacing: 3) {
-                        if isAvailable {
-                            Button {
-                                fileShelf.preview(item: item)
-                            } label: {
-                                Image(systemName: "eye.fill")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 18, height: 18)
-                                    .background(Circle().fill(.black.opacity(0.7)))
-                            }
-                            .buttonStyle(.plain)
-                        }
+                VStack(spacing: 1) {
+                    Text(item.displayName)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(isAvailable ? 0.9 : 0.45))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(width: 78)
 
+                    Text(isAvailable ? item.formattedSize : "Missing")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(isAvailable ? .white.opacity(0.48) : .orange.opacity(0.8))
+                }
+            }
+            .padding(6)
+            .overlay {
+                MultiFileDragSource(
+                    dragItemsProvider: {
+                        let urls = fileShelf.urlsForDragging(startingWith: item)
+                        let draggedURL = item.resolveURL()
+                        return urls.map { url in
+                            let image: NSImage
+                            if url == draggedURL, let thumbnail {
+                                image = thumbnail
+                            } else {
+                                image = NSWorkspace.shared.icon(forFile: url.path)
+                            }
+                            return (url: url, image: image)
+                        }
+                    },
+                    onClick: {
+                        fileShelf.toggleSelection(id: item.id)
+                    },
+                    onDoubleClick: {
+                        fileShelf.preview(item: item)
+                    }
+                )
+            }
+
+            if isHovering {
+                HStack(spacing: 3) {
+                    if isAvailable {
                         Button {
-                            fileShelf.remove(id: item.id)
+                            fileShelf.preview(item: item)
                         } label: {
-                            Image(systemName: "xmark")
+                            Image(systemName: "eye.fill")
                                 .font(.system(size: 8.5, weight: .bold))
                                 .foregroundStyle(.white)
                                 .frame(width: 18, height: 18)
@@ -169,29 +201,27 @@ private struct ShelfTileView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(4)
-                } else if isSelected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(.cyan)
-                        .padding(4)
+
+                    Button {
+                        fileShelf.remove(id: item.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 18, height: 18)
+                            .background(Circle().fill(.black.opacity(0.7)))
+                    }
+                    .buttonStyle(.plain)
                 }
-            }
-
-            VStack(spacing: 1) {
-                Text(item.displayName)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(isAvailable ? 0.9 : 0.45))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(width: 78)
-
-                Text(isAvailable ? item.formattedSize : "Missing")
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(isAvailable ? .white.opacity(0.48) : .orange.opacity(0.8))
+                .padding(10)
+            } else if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.cyan)
+                    .padding(10)
+                    .allowsHitTesting(false)
             }
         }
-        .padding(6)
         .background {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(isSelected ? .white.opacity(0.14) : .white.opacity(0.05))
@@ -206,12 +236,6 @@ private struct ShelfTileView: View {
             } else if fileShelf.hoveredItemID == item.id {
                 fileShelf.hoveredItemID = nil
             }
-        }
-        .onTapGesture(count: 2) {
-            fileShelf.preview(item: item)
-        }
-        .onTapGesture {
-            fileShelf.toggleSelection(id: item.id)
         }
         .contextMenu {
             if isAvailable {
@@ -234,14 +258,118 @@ private struct ShelfTileView: View {
             }
             Button("Remove", role: .destructive) { fileShelf.remove(id: item.id) }
         }
-        .onDrag {
-            guard let url = item.resolveURL() else {
-                return NSItemProvider()
-            }
-            return NSItemProvider(object: url as NSURL)
-        }
         .task(id: item.id) {
             await fileShelf.loadThumbnailIfNeeded(for: item)
         }
+    }
+}
+
+private struct MultiFileDragSource: NSViewRepresentable {
+    let dragItemsProvider: () -> [(url: URL, image: NSImage)]
+    let onClick: () -> Void
+    let onDoubleClick: () -> Void
+
+    func makeNSView(context: Context) -> ShelfDragSourceView {
+        let view = ShelfDragSourceView()
+        view.dragItemsProvider = dragItemsProvider
+        view.onClick = onClick
+        view.onDoubleClick = onDoubleClick
+        return view
+    }
+
+    func updateNSView(_ nsView: ShelfDragSourceView, context: Context) {
+        nsView.dragItemsProvider = dragItemsProvider
+        nsView.onClick = onClick
+        nsView.onDoubleClick = onDoubleClick
+    }
+}
+
+@MainActor
+final class ShelfDragSourceView: NSView, NSDraggingSource {
+    var dragItemsProvider: () -> [(url: URL, image: NSImage)] = { [] }
+    var onClick: () -> Void = {}
+    var onDoubleClick: () -> Void = {}
+
+    private var mouseDownEvent: NSEvent?
+    private var dragOrigin: NSPoint?
+    private var didStartDrag = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let event = NSApp.currentEvent {
+            if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
+                return nil
+            }
+        }
+        return super.hitTest(point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            mouseDownEvent = nil
+            dragOrigin = nil
+            didStartDrag = false
+            onDoubleClick()
+            return
+        }
+        mouseDownEvent = event
+        dragOrigin = convert(event.locationInWindow, from: nil)
+        didStartDrag = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let mouseDownEvent, let dragOrigin, !didStartDrag else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        guard hypot(current.x - dragOrigin.x, current.y - dragOrigin.y) >= 4.0 else { return }
+
+        let entries = dragItemsProvider()
+        guard !entries.isEmpty else { return }
+        didStartDrag = true
+
+        let iconSize: CGFloat = 52
+        let baseOrigin = NSPoint(
+            x: max(0, (bounds.width - iconSize) / 2),
+            y: max(0, (bounds.height - iconSize) / 2)
+        )
+
+        let draggingItems: [NSDraggingItem] = entries.enumerated().map { index, entry in
+            let draggingItem = NSDraggingItem(pasteboardWriter: entry.url as NSURL)
+            let offset = CGFloat(min(index, 4)) * 5.0
+            let frame = NSRect(
+                x: baseOrigin.x + offset,
+                y: baseOrigin.y - offset,
+                width: iconSize,
+                height: iconSize
+            )
+            draggingItem.setDraggingFrame(frame, contents: entry.image)
+            return draggingItem
+        }
+
+        let session = beginDraggingSession(with: draggingItems, event: mouseDownEvent, source: self)
+        session.draggingFormation = .pile
+        session.animatesToStartingPositionsOnCancelOrFail = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let shouldClick = !didStartDrag && mouseDownEvent?.clickCount == 1
+        mouseDownEvent = nil
+        dragOrigin = nil
+        didStartDrag = false
+        if shouldClick {
+            onClick()
+        }
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy, .link] : []
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        mouseDownEvent = nil
+        dragOrigin = nil
+        didStartDrag = false
     }
 }
