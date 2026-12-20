@@ -2,28 +2,38 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+    paths-ignore:
+      - "README.md"
+      - "LICENSE"
+      - ".gitignore"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / version (e.g. v1.0.0)"
+        description: "Optional explicit release tag (e.g. v1.1.0). Leave blank to auto-bump patch."
         required: false
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
-    # Note: GlassNotch targets macOS 26+ (Swift 6.2+).
-    # macos-latest tracks GitHub's latest macOS runner image; switch to macos-26
-    # explicitly if your organization pins runner versions.
     runs-on: macos-latest
+    if: "!contains(github.event.head_commit.message, '[skip release]')"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve version and tag
         id: meta
@@ -32,15 +42,23 @@ jobs:
         run: |
           if [[ -n "$INPUT_TAG" ]]; then
             TAG="$INPUT_TAG"
-          else
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
+          else
+            # Auto-bump the latest vX.Y.Z tag on pushes to main (starts at v1.0.0 if none exist).
+            LATEST=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+            if [[ -z "$LATEST" ]]; then
+              TAG="v1.0.0"
+            else
+              BASE="${LATEST#v}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE"
+              TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+            fi
           fi
           VERSION="${TAG#v}"
-          if [[ -z "$VERSION" ]]; then
-            VERSION="0.0.0"
-          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG (version: $VERSION)"
 
       - name: Show toolchain versions
         run: |
@@ -53,8 +71,13 @@ jobs:
       - name: Build app bundle
         run: ./scripts/build-app.sh
 
-      - name: Verify app signature
-        run: codesign --verify --deep --strict build/GlassNotch.app
+      - name: Stamp bundle version and re-sign
+        run: |
+          PLIST="build/GlassNotch.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ steps.meta.outputs.version }}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$PLIST"
+          codesign --force --deep --sign - --identifier "com.glassnotch.app" build/GlassNotch.app
+          codesign --verify --deep --strict build/GlassNotch.app
 
       - name: Package DMG
         run: ./scripts/make-dmg.sh "${{ steps.meta.outputs.version }}"
@@ -67,9 +90,11 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: GlassNotch ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
+          make_latest: "true"
           files: build/GlassNotch-*.dmg
